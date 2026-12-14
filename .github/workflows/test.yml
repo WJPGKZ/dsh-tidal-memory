@@ -15,6 +15,8 @@ jobs:
           version: 11.28.5
       - run: pnpm install --frozen-lockfile
       - run: pnpm install:host
+      - run: pnpm install:rc2
+      - run: pnpm test:rc2
       - run: pnpm check
       - name: Unit tests with bounded Windows concurrency
         run: pnpm test:unit

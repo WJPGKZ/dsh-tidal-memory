@@ -2,9 +2,9 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export function prepareHost() {
-  const root = process.env.TIDAL_HOST_MODULES || fileURLToPath(new URL('./host-fixture/node_modules/', import.meta.url));
-  const fixture = JSON.parse(readFileSync(new URL('./host-fixture/package.json', import.meta.url), 'utf8'));
+export function prepareHost(directory = 'host-fixture') {
+  const root = process.env.TIDAL_HOST_MODULES || fileURLToPath(new URL(`./${directory}/node_modules/`, import.meta.url));
+  const fixture = JSON.parse(readFileSync(new URL(`./${directory}/package.json`, import.meta.url), 'utf8'));
   for (const [name, expected] of Object.entries(fixture.dependencies)) {
     let actual;
     try {

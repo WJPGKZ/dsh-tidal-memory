@@ -4,6 +4,9 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { MemorySpace } from './store.js';
+import { activeWorkspace, managementRejection, sessionMetadata } from './host-contract.js';
+import { recallQuery, recallWindow, verifyPrivateRoute } from './request-context.js';
+export { recallQuery };
 import { LocalEmbedding, modelInventory } from './embedding.js';
 import { PrivateSessionRegistry } from './private-session-registry.js';
 import { SemanticIndex, semanticChunks, clearSemanticFiles } from './semantic-index.js';
@@ -50,11 +53,6 @@ async function waitForLocal(promise, timeout, signal) {
 }
 const textOf = message => (message?.content ?? []).filter(block => block.type === 'text')
   .map(block => block.text).join('\n').toWellFormed();
-export function recallQuery(text) {
-  if (text.length <= MAX_RECALL_QUERY_LENGTH) return text.toWellFormed();
-  const half = Math.floor((MAX_RECALL_QUERY_LENGTH - 1) / 2);
-  return `${text.slice(0, half)}\n${text.slice(-(MAX_RECALL_QUERY_LENGTH - half - 1))}`.toWellFormed();
-}
 const dateKey = localDateKey;
 function scheduledAt(date, time) {
   const [hours, minutes] = time.split(':').map(Number);
@@ -92,7 +90,7 @@ export class TidalRuntime {
     this.graphTasks = new Map();
     this.graphSuggestionTasks = new Map();
     this.lastSemanticTask = new Map();
-    this.prewarmQueue = Promise.resolve();
+    this.lastConversation = new Map();
     this.spaces = new Map();
     this.localWorkspaces = new Map();
     this.directoryReady = false;
@@ -118,11 +116,18 @@ export class TidalRuntime {
     const modelKey = this.embedding.key;
     this.embedding.configure(config);
     if (modelKey !== this.embedding.key) {
+      this.resetSemanticDiagnostics();
       for (const task of this.semanticTasks) task.controller.abort();
       for (const task of this.graphSuggestionTasks.values()) task.controller.abort();
       this.semanticQueries.clear();
       this.semanticResults.clear();
-    } else if (changed) this.semanticResults.clear();
+    } else if (changed) {
+      for (const task of this.semanticTasks) {
+        if (task.kind === 'prewarm' || !config.enabled ||
+            (task.binding && !sameBinding(this.bindingIn(task.space), task.binding))) task.controller.abort();
+      }
+      this.semanticResults.clear();
+    }
     for (const store of this.spaces.values()) store.setConfig(config);
     if (windowChanged) this.sessions.clear();
     if (changed) for (const state of this.sessions.values()) { state.context = null; state.semantic = null; }
@@ -172,7 +177,7 @@ export class TidalRuntime {
     requireValue(live && canonicalCwd(live.path) === canonicalCwd(row.cwd), 'WORKSPACE_OFFLINE', 'DSH 工作区位置已变化。', 409);
     return verifiedLocalDirectory(this.root, row, name, !this.spaces.has(name));
   }
-  refreshWorkspaceFolders() {
+  refreshWorkspaceFolders(initialize = true) {
     const rows = this.workspaceDirectory();
     const receipts = locations(this.root), reserved = new Set([...this.names(), ...receipts.map(item => item.space)]);
     const next = new Map();
@@ -186,17 +191,21 @@ export class TidalRuntime {
       try {
         requireValue(!next.has(space) && (!binding || !known || binding.space === known.space),
           'WORKSPACE_CHANGED', '工作区和现有空间的对应关系冲突，未合并。', 409);
-        if (known && this.localWorkspaces.get(space)?.id === row.id && !this.localWorkspaces.get(space).error)
+        if (known && (!initialize || (this.localWorkspaces.get(space)?.id === row.id && !this.localWorkspaces.get(space).error)))
           verifiedLocalDirectory(this.root, row, space);
-        else prepareWorkspace(this.root, row, space);
+        else if (initialize) prepareWorkspace(this.root, row, space);
+        else requireValue(!existsSync(join(row.cwd, LOCAL_FOLDER)), 'WORKSPACE_FOLDER_CONFLICT',
+          '工作区已有未登记的记忆目录；未接管或覆盖。', 409);
       } catch (reason) {
         error = { code: reason.code || 'WORKSPACE_FOLDER_UNAVAILABLE', message: reason instanceof MemoryError ?
           reason.message : '工作区记忆目录不可用；请检查磁盘与访问权限。' };
       }
       next.set(space, { ...row, space, bound: Boolean(binding), memoryDirectory: join(row.cwd, LOCAL_FOLDER), ...(error ? { error } : {}) });
     }
-    this.localWorkspaces = next;
-    this.directoryReady = true;
+    if (initialize) {
+      this.localWorkspaces = next;
+      this.directoryReady = true;
+    }
     return [...next.values()];
   }
   names() {
@@ -219,13 +228,7 @@ export class TidalRuntime {
     return rows.map(({ id, title, path }) => ({ id, title, cwd: path }));
   }
   activeBinding(binding) {
-    if (!binding) return undefined;
-    const local = this.localWorkspaces.get(binding.space);
-    if (local?.error || (local && canonicalCwd(local.cwd) !== canonicalCwd(binding.cwd))) return undefined;
-    const id = binding.workspaceId || local?.id;
-    if (!id) return binding;
-    const row = this.hostService('workspaceRegistry')?.get?.(id);
-    return row?.id === id && canonicalCwd(row.path) === canonicalCwd(binding.cwd) ? binding : undefined;
+    return activeWorkspace(binding, this.localWorkspaces.get(binding?.space), this.hostService('workspaceRegistry'));
   }
   bindingAt(cwd) { return this.activeBinding(bindingFor(this.config, cwd)); }
   bindingIn(space) { return this.activeBinding(this.config.bindings.find(item => item.space === space)); }
@@ -381,14 +384,7 @@ export class TidalRuntime {
       evidenceId: state.evidenceId === undefined ? undefined : `user-event:${state.evidenceId}` });
   }
   queryWindow(state, store, actor) {
-    const pending = state.pendingQueries ?? [];
-    const focus = store.sessionFocus(actor);
-    const focusText = [focus.task?.text, focus.scene?.title].filter(Boolean).join(' ');
-    const recent = (state.recent ?? []).map(item => item.text);
-    const queries = [...(focusText ? [focusText] : []), ...recent, ...pending]
-      .filter(Boolean).slice(-this.config.contextMessages);
-    const query = pending.at(-1) ?? (state.query ? recallQuery(state.query) : focusText);
-    return { query, contextQueries: queries.filter(text => text !== query).reverse(), pending: pending.length > 0 };
+    return recallWindow(state, store.sessionFocus(actor), this.config.contextMessages);
   }
   semanticKey(store, query, contextQueries) {
     return JSON.stringify([this.embedding.key, store.name, query, contextQueries]);
@@ -410,7 +406,21 @@ export class TidalRuntime {
     return { semantic: [], semanticStatus: { mode: this.config.embeddingMode, state: 'lexical',
       code: 'SEMANTIC_NOT_PREPARED', message: '语义线索尚未就绪或记忆已经变化，本次只使用词面检索。' } };
   }
+  resetSemanticDiagnostics() {
+    this.lastSemanticTask.clear();
+    if (this.lastError?.operation === 'semantic') this.lastError = null;
+  }
+  semanticDiagnostics(space) {
+    const { key, state } = this.embedding;
+    const index = this.spaces.get(space)?.semanticIndex;
+    return { ...state,
+      index: index && index.modelKey === key ? index.status() : null,
+      tasks: [...this.semanticTasks].filter(task => task.space === space && task.modelKey === key)
+        .map(({ kind, state }) => ({ kind, state })),
+      lastTask: this.lastSemanticTask.get(space) ?? null };
+  }
   trackSemanticTask(task, job) {
+    task.modelKey = this.embedding.key;
     task.promise = job;
     this.semanticTasks.add(task);
     this.jobs.add(job);
@@ -418,8 +428,13 @@ export class TidalRuntime {
       task.state = state;
       this.semanticTasks.delete(task);
       this.jobs.delete(job);
-      this.lastSemanticTask.set(task.space, { kind: task.kind, state, at: this.clock().toISOString(),
-        ...(error && state === 'failed' ? { code: error.code ?? 'SEMANTIC_FAILED' } : {}) });
+      if (task.modelKey === this.embedding.key) {
+        this.lastSemanticTask.set(task.space, { kind: task.kind, state, at: this.clock().toISOString(),
+          ...(error && state === 'failed' ? { code: error.code ?? 'SEMANTIC_FAILED' } : {}) });
+        if (state === 'completed' && this.lastError?.operation === 'semantic' &&
+            this.lastError.space === task.space && this.lastError.background) this.lastError = null;
+      }
+      this.drainPrewarm();
     };
     job.then(() => finish('completed'), error =>
       finish(task.controller.signal.aborted || error?.code === 'SEMANTIC_CANCELLED' ? 'cancelled' : 'failed', error));
@@ -479,25 +494,74 @@ export class TidalRuntime {
       if (this.graphSuggestionTasks.get(store.name) === task) this.graphSuggestionTasks.delete(store.name);
     }
   }
-  requestPrewarm(store) {
-    if (this.disposed || this.config.embeddingMode === 'off') return { state: 'disabled' };
+  yieldPrewarm(space) {
+    for (const task of this.semanticTasks) {
+      if (task.kind !== 'prewarm' || task.space !== space) continue;
+      if (task.state === 'queued') task.controller.abort();
+      else task.stopAfterBatch = true;
+    }
+  }
+  drainPrewarm() {
+    if (this.disposed) return;
+    let next;
+    for (const task of this.semanticTasks) {
+      if (task.kind === 'foreground' || task.state === 'running') return;
+      if (task.controller.signal.aborted) continue;
+      if (!next || (this.lastConversation.get(task.space) ?? 0) > (this.lastConversation.get(next.space) ?? 0))
+        next = task;
+    }
+    if (!next) return;
+    next.state = 'running';
+    next.run().then(result => {
+      if (next.controller.signal.aborted || next.stopAfterBatch) next.cancel();
+      else if (result?.paused) {
+        next.state = 'queued';
+        this.drainPrewarm();
+      } else next.resolve();
+    }, next.reject);
+  }
+  requestPrewarm(store, force = false) {
+    if (this.disposed || !this.config.enabled || this.config.embeddingMode === 'off') return { state: 'disabled' };
     if ([...this.semanticTasks].some(task => task.space === store.name)) return { state: 'busy' };
-    const task = { space: store.name, kind: 'prewarm', state: 'queued', controller: new AbortController() };
-    const run = async () => {
-      requireValue(!this.disposed && !task.controller.signal.aborted, 'SEMANTIC_CANCELLED', '后台索引准备已取消。', 409);
-      task.state = 'running';
-      store.semanticIndex ??= new SemanticIndex(store);
-      await store.semanticIndex.sync(this.embedding, { signal: task.controller.signal });
+    const binding = this.config.bindings.find(item => item.space === store.name);
+    if (!force && !binding) return { state: 'disabled' };
+    const idleSince = this.workspaceActivity.get(store.name) ?? this.lastActivity;
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const task = { space: store.name, kind: 'prewarm', state: 'queued', controller: new AbortController(),
+      resolve, reject, cancel: () => reject(new MemoryError('SEMANTIC_CANCELLED', '后台索引准备已取消。', 409)) };
+    const { signal } = task.controller;
+    const modelKey = this.embedding.key;
+    signal.addEventListener('abort', () => { if (task.state === 'queued') task.cancel(); }, { once: true });
+    const validate = () => {
+      requireValue(!this.disposed && !signal.aborted && this.config.enabled && this.embedding.key === modelKey &&
+        this.spaces.get(store.name) === store && (!binding || sameBinding(this.bindingIn(store.name), binding)),
+      'SEMANTIC_CANCELLED', '后台索引准备已失效。', 409);
+      requireValue(this.space(store.name) === store, 'WORKSPACE_CHANGED', '空间位置已变化。', 409);
     };
-    const job = this.prewarmQueue.then(run, run);
-    this.prewarmQueue = job;
-    this.trackSemanticTask(task, job);
-    job.catch(error => {
-      if (error.code !== 'SEMANTIC_CANCELLED' && !this.disposed)
+    task.run = async () => {
+      validate();
+      if (task.stopAfterBatch || [...this.ctx.agents.list()].some(agent => agent.status === 'running' &&
+          this.bindingAt(agent.session.header.cwd)?.space === store.name) ||
+          (!force && !this.idleForMaintenance(store.name, idleSince))) {
+        task.stopAfterBatch = true;
+        return;
+      }
+      store.semanticIndex ??= new SemanticIndex(store);
+      return store.semanticIndex.sync(this.embedding, { signal, validate,
+        shouldYield: () => task.stopAfterBatch || this.hasForegroundTask() });
+    };
+    this.trackSemanticTask(task, promise);
+    queueMicrotask(() => this.drainPrewarm());
+    promise.catch(error => {
+      if (task.modelKey === this.embedding.key && !signal.aborted && error.code !== 'SEMANTIC_CANCELLED' && !this.disposed)
         this.noteError(error.code ?? 'SEMANTIC_PREWARM_FAILED', '后台语义索引准备未完成，请检查模型状态。',
-          { operation: 'semantic', space: store.name });
+          { operation: 'semantic', space: store.name, background: true });
     });
     return { state: 'queued' };
+  }
+  hasForegroundTask() {
+    for (const task of this.semanticTasks) if (task.kind === 'foreground') return true;
+    return false;
   }
   async prepareSemantic(store, actor, query, options = {}, signal) {
     const contextQueries = options.contextQueries ?? [];
@@ -523,9 +587,9 @@ export class TidalRuntime {
           message: '找到精确标识符，本次未等待本地语义模型；匹配不等于事实验证。' } };
     }
     if (signal?.aborted) throw new MemoryError('SEMANTIC_CANCELLED', '当前语义检索已取消。', 409);
-    this.cancelPrewarm();
     const modelKey = this.embedding.key;
-    const task = { space: store.name, kind: 'foreground', state: 'running', controller: new AbortController() };
+    const task = { space: store.name, kind: 'foreground', state: 'running', controller: new AbortController(),
+      binding: this.bindingIn(store.name) };
     const abort = () => task.controller.abort();
     signal?.addEventListener('abort', abort, { once: true });
     const check = () => {
@@ -535,7 +599,9 @@ export class TidalRuntime {
     const job = (async () => {
       check();
       store.semanticIndex ??= new SemanticIndex(store);
-      await store.semanticIndex.sync(this.embedding, { signal: task.controller.signal });
+      await store.semanticIndex.sync(this.embedding, { signal: task.controller.signal,
+        validate: task.binding ? () => requireValue(sameBinding(this.bindingIn(store.name), task.binding) &&
+          this.space(store.name) === store, 'WORKSPACE_CHANGED', '语义准备期间工作区已变化。', 409) : undefined });
       check();
       const pack = await this.embedding.ready();
       check();
@@ -580,13 +646,14 @@ export class TidalRuntime {
     this.trackSemanticTask(task, job);
     try {
       const result = await waitForLocal(job, this.config.embeddingTimeoutSeconds * 1000, task.controller.signal);
-      if (result.status.state === 'ready' && this.lastError?.operation === 'semantic' && this.lastError.space === store.name)
+      if (modelKey === this.embedding.key && result.status.state === 'ready' &&
+          this.lastError?.operation === 'semantic' && this.lastError.space === store.name)
         this.lastError = null;
       return result;
     }
     catch (error) {
       task.controller.abort();
-      if (error.code !== 'SEMANTIC_CANCELLED')
+      if (modelKey === this.embedding.key && error.code !== 'SEMANTIC_CANCELLED')
         this.noteError(error.code ?? 'SEMANTIC_FAILED', `本地语义检索未完成：${error.message}`,
           { operation: 'semantic', space: store.name });
       return { key, resultKey: this.semanticResultKey(store, actor, query, contextQueries, options),
@@ -1096,7 +1163,8 @@ export class TidalRuntime {
     if (state?.state === 'inherited') return '该会话继承了私人日记历史，已在模型请求前阻止；请使用干净会话。';
     if (state?.state === 'exposed') {
       const main = this.privateMainFor(agent);
-      const route = session.requestContext?.();
+      // The first admission refresh precedes the host's first persisted request context.
+      const route = agent.model?.current?.() ?? session.requestContext?.() ?? this.pendingPrivateObservations.get(agent.id);
       if (!main || !binding || state.space !== binding.space ||
           state.lineage_id !== this.space(binding.space).lineageId ||
           state.provider !== main.provider || state.model !== main.model ||
@@ -1106,22 +1174,29 @@ export class TidalRuntime {
     }
     return null;
   }
-  privateContext({ agent }) {
+  privateContext({ agent, modelSelection }) {
+    const admission = this.privateCandidates.get(agent?.id);
     this.privateCandidates.delete(agent?.id);
     try {
       this.syncConfig();
       if (!this.config.enabled || !this.config.injectContext || !this.privateAgentDisposers.has(agent?.id)) return '';
       const main = this.privateMainFor(agent);
       if (!main) return '';
+      if (modelSelection && (modelSelection.provider !== main.provider || modelSelection.model !== main.model)) return '';
       if (this.privateSessionBlock(agent)) return '';
-      if (!main || this.privateSessionRegistry().get(agent.id)?.state === 'inherited') return '';
       const store = this.space(main.space);
       const candidate = store.privateJournalContext({
         sessionId: agent.id, provider: main.provider, model: main.model,
         now: this.clock(), maxBytes: this.config.privateContextBudget,
       });
       if (!candidate) return '';
-      this.privateCandidates.set(agent.id, { space: main.space, receipt: candidate.receipt });
+      if (admission?.refresh) {
+        const pending = this.pendingPrivateObservations.get(agent.id);
+        return pending && admission.textHash === hash(candidate.text) &&
+          pending.provider === main.provider && pending.model === main.model ? candidate.text : '';
+      }
+      this.privateCandidates.set(agent.id, { space: main.space, provider: main.provider, model: main.model,
+        receipt: candidate.receipt, textHash: hash(candidate.text) });
       return candidate.text;
     } catch (error) {
       this.noteError(error.code ?? 'PRIVATE_CONTEXT_FAILED',
@@ -1133,22 +1208,28 @@ export class TidalRuntime {
     if (!agent?.ctx?.on || this.privateAgentDisposers.has(agent.id)) return;
     const dispose = agent.ctx.on('agent/request', async (payload, next) => {
       const config = await next();
-      const candidate = this.privateCandidates.get(agent.id);
+      const prepared = this.privateCandidates.get(agent.id);
+      const candidate = prepared?.refresh ? undefined : prepared;
       const state = this.privateSessionRegistry().get(agent.id);
-      if (!candidate && state?.state !== 'exposed') return config;
+      if (!candidate && !state) {
+        this.privateCandidates.set(agent.id, { refresh: true });
+        return config;
+      }
+      this.syncConfig();
       const main = this.privateMainFor(agent);
-      requireValue(state?.state !== 'inherited' && (state?.state !== 'exposed' || !this.privateSessionBlock(agent)) && main &&
-        config.provider === main.provider && config.model === main.model,
-      'PRIVATE_ROUTE_UNAUTHORIZED', '私人日记主会话或模型路由未获授权，已在模型请求前阻止。', 403);
+      verifyPrivateRoute(main, config, candidate, state, this.privateSessionBlock(agent));
       this.privateSessionRegistry().markExposed({
         sessionId: agent.id, space: main.space, lineageId: this.space(main.space).lineageId,
         provider: main.provider, model: main.model, now: this.clock().toISOString(),
       });
       this.space(main.space).reconcileForgetLedger();
       if (state?.state !== 'exposed') this.sessions.delete(agent.id);
-      this.privateCandidates.delete(agent.id);
+      const previous = this.pendingPrivateObservations.get(agent.id);
+      const retry = previous?.turn === payload.turn && previous.step === payload.step;
+      if (!retry) this.pendingPrivateObservations.delete(agent.id);
+      this.privateCandidates.set(agent.id, { refresh: true, textHash: candidate?.textHash ?? (retry ? previous.textHash : undefined) });
       if (candidate) this.pendingPrivateObservations.set(agent.id, {
-        ...candidate.receipt, turn: payload.turn, step: payload.step,
+        ...candidate.receipt, turn: payload.turn, step: payload.step, textHash: candidate.textHash,
       });
       return config;
     });
@@ -1200,9 +1281,9 @@ export class TidalRuntime {
     try {
       this.syncConfig();
       if (!this.config.enabled) return decision;
-      this.cancelPrewarm();
       const binding = this.bindingAt(agent.session?.header.cwd);
       if (!binding) return decision;
+      this.yieldPrewarm(binding.space);
       this.cancelGraphBuild(binding.space);
       const { actor } = this.forAgent(agent);
       const state = this.sessionState(agent.session, binding.space);
@@ -1250,9 +1331,9 @@ export class TidalRuntime {
     try {
       this.syncConfig();
       if (!this.config.enabled || this.ctx.agents.get(session.id)?.session !== session) return;
-      this.cancelPrewarm();
       const binding = this.bindingAt(session.header.cwd);
       if (!binding) return;
+      this.yieldPrewarm(binding.space);
       this.cancelGraphBuild(binding.space);
       const agent = this.ctx.agents.get(session.id);
       const blocked = this.privateSessionBlock(agent);
@@ -1266,12 +1347,17 @@ export class TidalRuntime {
         const pending = this.pendingPrivateObservations.get(session.id);
         if (pending && pending.turn === event.data.turn && pending.step === event.data.step) {
           this.pendingPrivateObservations.delete(session.id);
-          if (!event.data.interrupted) {
+          if (!event.data.interrupted && !blocked && pending.admitted) {
             const store = this.space(binding.space);
             if (!store.recordPrivateObservation(pending, new Date(event.time).toISOString()))
               this.noteError('PRIVATE_OBSERVATION_STALE', '私人日记回顾期间文件版本变化；本次回顾未登记。');
           }
         }
+      }
+      if (event.type === 'user/message' && event.data?.source?.kind === 'runtime-context') {
+        const pending = this.pendingPrivateObservations.get(session.id);
+        if (pending) pending.admitted = event.data.source.sections?.some(section =>
+          section.name === 'tidal-private-journal' && typeof section.text === 'string' && hash(section.text) === pending.textHash);
       }
       if (event.type === 'turn/start') { state.context = null; state.turn = event.data.turn; }
       if (event.type === 'turn/end') {
@@ -1312,6 +1398,7 @@ export class TidalRuntime {
         this.noteError('SENSITIVE_CONTENT_SKIPPED', '消息可能包含凭据，未进入普通记忆或自动召回。');
       }
       if (user && text.trim() && !containsCredential(text)) {
+        this.lastConversation.set(binding.space, state.lastSeen);
         if (state.pendingRecall?.query === recallQuery(text)) {
           const store = this.space(binding.space);
           for (const id of state.pendingRecall.ids) store.recordRetrieval(id, `${session.id}:user-event:${event.seq}`);
@@ -1424,6 +1511,9 @@ export class TidalRuntime {
       return '[潮汐记忆暂不可用：请勿声称已检索到历史记录。]';
     }
   }
+  idleForMaintenance(name, fallback = this.lastActivity) {
+    return this.clock().getTime() - (this.workspaceActivity.get(name) ?? fallback) >= this.config.idleMinutes * 60000;
+  }
   async tick(force = false, selectedSpace) {
     if (this.disposed || this.busy) return { busy: true };
     this.syncConfig();
@@ -1438,7 +1528,7 @@ export class TidalRuntime {
         if (agents.some(agent => agent.status === 'running')) {
           results.push({ space: name, waitingForConversation: true }); continue;
         }
-        if (!force && this.clock().getTime() - (this.workspaceActivity.get(name) ?? this.lastActivity) < this.config.idleMinutes * 60000) {
+        if (!force && !this.idleForMaintenance(name)) {
           results.push({ space: name, waiting: true }); continue;
         }
         let store;
@@ -1453,7 +1543,7 @@ export class TidalRuntime {
         const consolidation = this.config.autoConsolidate ? store.consolidate() : { disabled: true };
         const maintenance = store.maintenance();
         this.invalidateSpace(name);
-        const semanticPrewarm = this.requestPrewarm(store);
+        const semanticPrewarm = this.requestPrewarm(store, force);
         const graphPreparation = this.config.graphRecall || store.graphIndex ?
           this.requestGraphBuild(store) : { state: 'disabled' };
         results.push({ space: name, ...maintenance, captureRetry, localOrganization, consolidation, semanticPrewarm, graphPreparation });
@@ -1496,13 +1586,14 @@ export class TidalRuntime {
     let values = {}, metadataError = null;
     try {
       const cache = this.hostService('sessionProjectionCache');
-      const snapshot = live ? this.hostService('sessionProjections')?.cachedSnapshot?.(live) :
-        cache?.cachedSnapshot?.(header) ?? cache?.cachedPredecessorTitle?.(header);
+      const snapshot = sessionMetadata(this.hostService('sessionProjections'), cache, header, live);
+      if (snapshot?.meta?.modelSelection?.error || snapshot?.meta?.title?.error) throw new Error('Invalid session projection');
       values = snapshot?.values ?? {};
     } catch {
       metadataError = 'SESSION_METADATA_READ_FAILED';
     }
-    const route = live?.requestContext?.() ?? values.modelSelection?.next ?? values.modelSelection?.lastUsed;
+    const route = (live ? agent?.model?.current?.() : undefined) ??
+      values.modelSelection?.next ?? live?.requestContext?.() ?? values.modelSelection?.lastUsed;
     return { id, title: typeof values.title === 'string' ? values.title : '',
       cwd: header.cwd ?? '', status: agent?.status ?? (live ? 'idle' : 'inactive'),
       origin: header.origin ?? 'primary', child: Boolean(header.parentSession || header.origin === 'subagent'),
@@ -1537,10 +1628,13 @@ export class TidalRuntime {
     const signal = AbortSignal.timeout(30_000);
     const listed = await query.listSessions(signal);
     requireValue(Array.isArray(listed), 'SESSION_CATALOG_INVALID', '宿主返回的会话目录格式无效。', 502);
+    this.syncConfig();
+    requireValue(sameBinding(this.bindingIn(spaceName), binding), 'WORKSPACE_SESSIONS_CHANGED', '工作区绑定已变化，请重新读取。', 409);
+    const workspacePath = canonicalCwd(binding.cwd);
     const unique = new Map();
     for (const item of listed) {
       const header = item?.header;
-      if (typeof header?.id === 'string' && this.bindingAt(header.cwd)?.space === spaceName)
+      if (typeof header?.id === 'string' && canonicalCwd(header.cwd) === workspacePath)
         unique.set(header.id, header);
     }
     const registry = this.privateSessionRegistry();
@@ -2038,7 +2132,7 @@ export class TidalRuntime {
   }
   async api(method, path, query, body) {
     this.syncConfig();
-    if (method === 'GET' && path === '/workspaces') return { items: this.refreshWorkspaceFolders() };
+    if (method === 'GET' && path === '/workspaces') return { items: this.refreshWorkspaceFolders(false) };
     const spaceName = slug(query.get('space') ?? 'default');
     if (method === 'POST' && path === '/workspace-binding') return this.changeBinding(spaceName, body);
     if (method === 'POST' && path === '/workspace-selection') {
@@ -2093,10 +2187,7 @@ export class TidalRuntime {
         modelApiKey: (({ supported, configured }) => ({ supported, configured }))(modelApiKeyStatus(this.root)),
         modelPacks: modelInventory(this.root).map(item => ({ ...item,
           installCommand: `${command} --edition ${item.edition} --root ${quote(this.root)}` })),
-        semantic: { ...this.embedding.state, index: this.spaces.get(spaceName)?.semanticIndex?.status() ?? null,
-          tasks: [...this.semanticTasks].filter(task => task.space === spaceName)
-            .map(task => ({ kind: task.kind, state: task.state })),
-          lastTask: this.lastSemanticTask.get(spaceName) ?? null },
+        semantic: this.semanticDiagnostics(spaceName),
         graph: this.spaces.get(spaceName)?.graphIndex?.status() ??
           { state: 'unprepared', progress: { phase: 'waiting', scanned: 0 }, indexed: 0, error: null },
         config: this.config, legacyModelExtractionIgnored: this.legacyModelExtractionIgnored,
@@ -2222,11 +2313,12 @@ export class TidalRuntime {
     }
     if (method === 'POST' && path === '/semantic/rebuild') {
       requireValue(this.config.embeddingMode !== 'off', 'SEMANTIC_DISABLED', '请先启用语义组合。');
-      requireValue(![...this.semanticTasks].some(task => task.kind === 'foreground'), 'SEMANTIC_BUSY',
+      requireValue(!this.hasForegroundTask(), 'SEMANTIC_BUSY',
         '共享本地模型正在响应前台语义请求，请稍后重建。', 409);
       const prewarm = [...this.semanticTasks].filter(task => task.kind === 'prewarm');
       this.cancelPrewarm();
       this.embedding.reload();
+      this.resetSemanticDiagnostics();
       await Promise.allSettled(prewarm.map(task => task.promise));
       store.semanticIndex?.close();
       store.semanticIndex = null;
@@ -2348,7 +2440,7 @@ export class TidalRuntime {
     }
     throw new MemoryError('NOT_FOUND', '没有此接口。', 404);
   }
-  async handle(req, res) {
+  async handle(req, res, peer) {
     const reply = (status, value) => {
       if (res.writableEnded) return;
       res.statusCode = status;
@@ -2358,8 +2450,7 @@ export class TidalRuntime {
       res.end(JSON.stringify(value));
     };
     try {
-      requireValue(this.ctx.connection?.requestRejection, 'AUTH_UNAVAILABLE', '宿主认证服务不可用。', 503);
-      const rejection = this.ctx.connection.requestRejection(req);
+      const rejection = managementRejection(this.ctx.connection, req, peer);
       if (rejection !== undefined) { res.statusCode = rejection; res.end(); return; }
       requireValue(['GET', 'POST'].includes(req.method), 'METHOD_NOT_ALLOWED', '请求方法不受支持。', 405);
       const url = new URL(req.url, 'http://localhost');

@@ -75,7 +75,8 @@ export function apply(ctx, rawConfig = {}) {
   ctx.on('domain/changed', change => {
     if (change?.domain === 'workspace') queueMicrotask(() => runtime.observeWorkspaceDirectory());
   }, { global: true });
-  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: PREFIX, handler: (req, res) => runtime.handle(req, res) }));
+  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: PREFIX, auth: 'required',
+    handler: (req, res, peer) => runtime.handle(req, res, peer) }));
   for (const agent of ctx.agents.list()) runtime.attachPrivateAgent(agent);
   ctx.on('agent/created', value => runtime.attachPrivateAgent(value?.agent ?? value), { global: true });
   ctx.on('session/event', (session, event) => runtime.onEvent(session, event), { global: true });

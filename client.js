@@ -56,7 +56,12 @@ window.__ModuleLoader__.load({
       .tidal .graph-edge{stroke:var(--tidal-accent);stroke-width:1.5;opacity:.7}.tidal .graph-edge.suggested{stroke-dasharray:6 5}
       .tidal .graph-edge.excluded{stroke:var(--dsw-alias-state-error-primary,#b43e46);stroke-dasharray:3 5}
       .tidal .graph-list{max-height:520px;overflow:auto}.tidal .graph-list h4{margin:14px 0 6px}
-      @media(max-width:760px){.tidal .cards{grid-template-columns:repeat(2,1fr)}.tidal .split,.tidal .fields{grid-template-columns:1fr}.tidal{padding:10px}}
+      .tidal .retrieval{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 16px}
+      .tidal .retrieval>div{flex:1 1 220px;min-width:0}.tidal .retrieval small{display:block;margin-top:5px}
+      .tidal .retrieval,.tidal .message,.tidal .badge,.tidal .card{overflow-wrap:anywhere}
+      .tidal .card details{margin-top:10px}.tidal .card summary{color:var(--tidal-muted);font-size:12px}
+      .tidal .card .path{display:block;margin-top:6px;line-height:1.5}
+      @media(max-width:760px){.tidal .cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.tidal .card{padding:12px}.tidal .hero{align-items:stretch;flex-direction:column}.tidal .hero label{min-width:0;flex:1}.tidal .split,.tidal .fields{grid-template-columns:1fr}.tidal{padding:10px}}
     `;
     async function request(space, path, body) {
       const separator = path.includes('?') ? '&' : '?';
@@ -65,8 +70,13 @@ window.__ModuleLoader__.load({
         ...(body === undefined ? {} : { method: 'POST',
           headers: { 'content-type': 'application/json', 'x-tidal-request': '1' }, body: JSON.stringify(body) }),
       });
+      if (!response.ok && !response.headers.get('content-type')?.includes('application/json')) {
+        if (response.status === 401 || response.status === 403) throw new Error('宿主未授权此操作，请在本机 DSH 中重新打开设置。');
+        throw new Error(`宿主管理服务不可用（${response.status}）`);
+      }
       const result = await response.json();
-      if (!response.ok || !result.ok) throw new Error(result.error?.message || `请求失败（${response.status}）`);
+      if (!response.ok || !result.ok) throw Object.assign(
+        new Error(result.error?.message || `请求失败（${response.status}）`), { code: result.error?.code });
       return result.data;
     }
     function download(file) {
@@ -394,11 +404,81 @@ window.__ModuleLoader__.load({
               !suggestions.items.length ? h('p', { className: 'muted' }, '本批没有达到门槛的语义候选。') : null,
               suggestions.nextCursor ? act('检查下一批语义候选', () => findSuggestions(suggestions.nextCursor)) : null) : null)) : null);
     }
+    function SemanticSummary({ status, openSettings }) {
+      const { semantic, config } = status;
+      const { index, tasks, lastTask } = semantic;
+      const off = config.embeddingMode === 'off';
+      const task = tasks.find(item => item.kind === 'foreground') ?? tasks[0] ?? lastTask;
+      const errors = new Map();
+      if (!off) for (const error of [semantic.error, index?.error, status.error?.operation === 'semantic' && status.error]) {
+        if (error && !errors.has(error.code)) errors.set(error.code, error.message);
+      }
+      const mode = off ? '词面检索' : config.embeddingMode === 'cpu' ? '本地语义 · CPU' : '本地语义 · 增强';
+      const indexed = index && (!semantic.fingerprint || index.fingerprint === semantic.fingerprint);
+      const progress = !indexed ? '当前库索引未准备' :
+        `${index.state === 'ready' && !index.pending ? '索引就绪' : '索引未完成'} ${index.indexed} / ${index.total} 条`;
+      const stage = task && `${task.kind === 'prewarm' ? '空闲预热' : '前台检索'}${taskStates[task.state] || task.state}`;
+      return h('div', { className: openSettings ? 'panel retrieval' : 'retrieval', 'aria-label': '当前工作区检索状态' },
+        h('div', null,
+          h('div', { className: 'row' }, h('strong', null, mode),
+            !off && h('span', { className: 'badge' }, semantic.ready ? '模型已加载' : '模型未就绪'),
+            !off && stage && h('span', { className: 'badge' }, tasks.length ? stage : `上次：${stage}`)),
+          h('small', null, off ? '按词面、别名、时间和来源检索，不加载向量模型。' :
+            `${semantic.model ? semantic.model + ' · ' : ''}${progress} · 只索引普通记忆，不含 L0 和私人日记。`),
+          errors.size > 0 && h('div', { className: 'message error', role: 'alert' },
+            ...Array.from(errors, ([code, message]) => h('div', { key: code }, `${code} · ${message}`)),
+            '本地语义不可用时仍可按词面检索。')),
+        openSettings && h('button', { type: 'button', onClick: openSettings }, errors.size ? '检查模型与索引' : '检索设置'));
+    }
+
+    function maintenanceSummary(result) {
+      return `${result.at} · 清理缓冲 ${result.expiredBuffers} 条 · 未编码过期 ${result.expiredUnencoded} 条 · 归档经历 ${result.forgottenEpisodes} 条`;
+    }
+    function Diagnostics({ status, retry }) {
+      const { capture, encoding, maintenance } = status;
+      const counts = capture?.counts;
+      const gaps = capture?.sessionsWithGaps ?? 0;
+      const expired = encoding?.expiredBeforeSleep ?? 0;
+      const reasons = value => Object.entries(value ?? {}).map(([reason, count]) =>
+        h('span', { key: reason, className: 'badge' }, `${reason} · ${count}`));
+      const retryButton = h('button', { type: 'button', onClick: retry }, '重试已登记事件');
+      return h(React.Fragment, null,
+        (counts?.failed || gaps) ? h('div', { className: 'message error row', role: 'alert' },
+          `捕获失败 ${counts.failed} 项 · 有缺口的会话 ${gaps} 个。`, retryButton) : null,
+        expired > 0 && h('p', { className: 'message error', role: 'alert' }, `有 ${expired} 条缓冲到期前未二次检查。`),
+        fold(`编码、捕获与维护诊断${counts?.review ? ` · ${counts.review} 项待核` : ''}`,
+          encoding && h('section', null, h('h3', null, '本地编码诊断'),
+            h('p', null, `规则 ${encoding.version} · 已检查 ${encoding.inspected} 条缓冲 · 保存 ${encoding.saved} 项`),
+            h('p', { className: 'muted' }, encoding.sleep ?
+              `二次编码 ${encoding.sleep.from} 至 ${encoding.sleep.until} · 检查 ${encoding.sleep.inspected} 条 · 新增 ${encoding.sleep.candidates} 条待确认候选` :
+              '尚未进行二次编码'),
+            h('div', { className: 'row' }, reasons(encoding.reasons))),
+          capture && h('section', null, h('h3', null, '事件捕获诊断'),
+            h('p', null, `有结果 ${counts.saved} · 无产出 ${counts.empty} · 待核 ${counts.review} · 等待配对 ${counts.waiting} · 失败 ${counts.failed} · 处理中 ${counts.pending}`),
+            h('p', { className: 'muted' }, `${capture.coverage} 有缺口的会话 ${gaps} 个。`),
+            h('div', { className: 'row' }, reasons(capture.reasons)),
+            h('p', null, '只重试已登记且当前仍可访问的干净会话；不会自动读取旧历史。'),
+            !counts.failed && !gaps && retryButton),
+          maintenance && h('section', null, h('h3', null, '最近维护'),
+            h('p', null, maintenanceSummary(maintenance)))));
+    }
+
     function Page({ sessionList }) {
       const [space, setSpace] = React.useState('');
       const oldView = React.useRef(false);
       const [tab, setTab] = React.useState('overview');
-      const [status, setStatus] = React.useState(null);
+      const [snapshot, setStatus] = React.useState(null);
+      const status = snapshot?.space === space ? snapshot : null;
+      const semanticSelect = React.useRef(null);
+      const jumpToSemantic = React.useRef(false);
+      React.useEffect(() => {
+        const select = semanticSelect.current;
+        if (tab !== 'settings' || !jumpToSemantic.current || !select) return;
+        jumpToSemantic.current = false;
+        select.closest('details').open = true;
+        select.focus({ preventScroll: true });
+        select.scrollIntoView({ block: 'center' });
+      }, [tab]);
       const [edits, setEdits] = React.useState({});
       const config = status?.space === space ? { ...status.config,
         ...Object.fromEntries(Object.entries(edits).map(([key, edit]) => [key, edit.value])) } : null;
@@ -445,9 +525,15 @@ window.__ModuleLoader__.load({
       async function refresh() {
         if (!space) return;
         const version = ++generation.current;
-        const data = await request(space, '/status');
-        if (version !== generation.current) return;
-        setStatus(data);
+        try {
+          const data = await request(space, '/status');
+          if (version === generation.current) {
+            setStatus(data);
+            return data;
+          }
+        } catch (error) {
+          if (version === generation.current) throw error;
+        }
       }
       async function readDirectory() {
         const ticket = ++directoryRequest.current;
@@ -475,7 +561,7 @@ window.__ModuleLoader__.load({
         return () => { generation.current++; sessionRequest.current++; };
       }, [space]);
       React.useEffect(() => {
-        if (status?.unavailable) return;
+        if (!status || status.unavailable) return;
         let live = true;
         if (tab === 'memories') request(space, `/memories?layer=${layer}&q=${encodeURIComponent(query)}&offset=${offset}`)
           .then(value => { if (live) setItems(value); })
@@ -484,7 +570,7 @@ window.__ModuleLoader__.load({
           .catch(error => { if (live) setNotice({ error: true, text: error.message }); });
         return () => { live = false; };
       }, [space, tab, layer, query, offset, status]);
-      async function run(action, message) {
+      async function run(action, message, refreshSemanticFailure = false) {
         setBusy(true); setNotice(null);
         try {
           const value = await action();
@@ -492,6 +578,15 @@ window.__ModuleLoader__.load({
           await refresh();
           return value;
         } catch (error) {
+          if (refreshSemanticFailure) {
+            try {
+              const latest = await refresh();
+              if (error.code && latest?.error?.operation === 'semantic' && latest.error.code === error.code) return;
+            } catch (refreshError) {
+              setNotice({ error: true, text: `${error.message} · 刷新状态失败：${refreshError.message}` });
+              return;
+            }
+          }
           setNotice({ error: true, text: error.message });
         } finally { setBusy(false); }
       }
@@ -506,6 +601,7 @@ window.__ModuleLoader__.load({
         if (next === space || (Object.keys(edits).length && !window.confirm('放弃未保存的设置并切换空间？取消可留在此处保存。'))) return;
         oldView.current = archived;
         sessionRequest.current++; generation.current++;
+        setStatus(null); setItems({ total: 0, items: [] }); setTraces([]);
         setEdits({}); setNotice(null); setSpace(next);
       };
       const patchDraft = (key, value) => setDraft(current => ({ ...current, [key]: value }));
@@ -633,11 +729,13 @@ window.__ModuleLoader__.load({
         h('p', null, '不会抢锁或启动第二个写入者；占用解除后点击刷新。暂停期间的消息不会伪装成已保存，也不会自动回放。'),
         button('重试打开空间', () => run(() => Promise.resolve())));
       else if (tab === 'overview') content = h('div', { className: 'stack' },
+        h(SemanticSummary, { status, openSettings: () => { jumpToSemantic.current = true; setTab('settings'); } }),
         h('div', { className: 'cards' }, status.layers.map(info => h('div', { className: 'card', key: info.id },
           h('small', null, `${info.id} / ${info.name}`), h('div', { className: 'count' }, info.count),
           h('div', { className: 'row' }, h('span', { className: 'badge' }, `${info.pending} 项待处理`),
             button('打开', () => { setLayer(info.id); setOffset(0); setTab('memories'); })),
-          h('p', { className: 'path muted' }, info.file ?? info.directory)))),
+          h('details', null, h('summary', { 'aria-label': `${info.id} 文件位置` }, '文件位置'),
+            h('code', { className: 'path muted' }, info.file ?? info.directory))))),
         h('div', { className: 'panel stack' },
           h('h3', null, '同工作区共享，不按会话分库'),
           h('p', { className: 'muted' }, '四层分别落盘。新记忆自动保存并参与召回，无需逐条审核；可召回不等于已核实。人工确认和纠错是可选操作，冲突不会自动覆盖。'),
@@ -648,30 +746,18 @@ window.__ModuleLoader__.load({
           status.legacyModelExtractionIgnored ? h('div', { className: 'message' },
             '已忽略旧版后台模型提炼配置；只有显式选择工作区模型或 API 并保存后才会发送整理材料。') : null,
           config.bindings.length === 0 ? h('div', { className: 'message' }, '尚未绑定工作区。请在“设置与迁移”中绑定；未绑定前不会读取或捕获聊天。') : null,
-          h('div', { className: 'row' }, button('立即整理', () => run(() => request(space, '/maintenance', {}), value =>
-            value.waitingForConversation ? '对话正在运行，整理已等待。' : JSON.stringify(value)), 'primary'),
+          h('div', { className: 'row' }, button('立即整理', () => run(() => request(space, '/maintenance', {}), value => {
+            const result = value.results?.find(row => row.space === space);
+            if (value.busy) return '已有整理任务正在运行。';
+            if (value.disabled) return '插件已停用，未执行整理。';
+            if (result?.waitingForConversation) return '对话正在运行，空闲后请重试。';
+            if (!result || result.unavailable) throw new Error(result?.error?.message || '当前空间未完成整理。');
+            return `整理完成 · ${maintenanceSummary(result)}`;
+          }), 'primary'),
           button('管理工作区绑定', () => setTab('settings'))),
           h('small', null, '当前没有人格配置。本插件不会建立身份、情绪或主动聊天。')),
-        status.encoding ? h('div', { className: 'panel' }, h('h3', null, '本地编码诊断'),
-          h('p', null, `规则 ${status.encoding.version} · 已检查 ${status.encoding.inspected} 条缓冲 · 保存 ${status.encoding.saved} 项`),
-          h('p', { className: 'muted' }, status.encoding.sleep ?
-            `二次编码 ${status.encoding.sleep.from} 至 ${status.encoding.sleep.until} · 检查 ${status.encoding.sleep.inspected} 条 · 新增 ${status.encoding.sleep.candidates} 条待确认候选 · 到期前未二次检查 ${status.encoding.expiredBeforeSleep ?? 0} 条` :
-            `尚未进行二次编码 · 到期前未二次检查 ${status.encoding.expiredBeforeSleep ?? 0} 条`),
-          h('pre', null, JSON.stringify(status.encoding.reasons, null, 2))) : null,
-        status.capture ? h('div', { className: 'panel stack' }, h('h3', null, '事件捕获诊断'),
-          h('p', null, `有结果 ${status.capture.counts.saved} · 无产出 ${status.capture.counts.empty} · 待核 ${status.capture.counts.review} · 等待配对 ${status.capture.counts.waiting} · 失败 ${status.capture.counts.failed} · 处理中 ${status.capture.counts.pending}`),
-          h('p', { className: 'muted' }, `${status.capture.coverage} 有缺口的会话 ${status.capture.sessionsWithGaps} 个。`),
-          h('small', null, '只重试已登记且当前仍可访问的干净会话；无法访问的事件不会自动读取旧历史。'),
-          button('重试已登记事件', () => run(() => request(space, '/capture/retry', {}), value =>
-            `已重试 ${value.retried} 项；当前不可访问 ${value.unavailable} 项；失败 ${value.failed} 项。`)),
-          h('details', null, h('summary', null, '查看脱敏原因'), h('pre', null, JSON.stringify(status.capture.reasons, null, 2)))) : null,
-        h('div', { className: 'panel' }, h('h3', null, '本地语义联想'),
-          h('p', null, status.semantic?.mode === 'off' ? '标准组合：词面、别名、时间及来源关系检索，不加载 embedding。' :
-            `${status.semantic?.ready ? '模型已加载' : '模型未就绪'} · ${status.semantic?.model ?? '等待首次准备'} · 索引 ${status.semantic?.index?.indexed ?? 0} / ${status.semantic?.index?.total ?? '?'} 条`),
-          h('p', { className: 'muted' }, '四层和工作区边界保持不变。向量只联想候选，不替代来源、不判断真伪，也不读取私人日记。'),
-          status.semantic?.error ? h('p', { role: 'alert' }, `${status.semantic.error.code} · ${status.semantic.error.message}`) : null,
-          button('选择语义组合', () => setTab('settings'))),
-        status.maintenance ? h('div', { className: 'panel' }, h('h3', null, '最近维护'), h('pre', null, JSON.stringify(status.maintenance, null, 2))) : null);
+        h(Diagnostics, { status, retry: () => run(() => request(space, '/capture/retry', {}), value =>
+          `已重试 ${value.retried} 项；当前不可访问 ${value.unavailable} 项；失败 ${value.failed} 项。`) }));
       else if (tab === 'graph') content = h(GraphView, { key: space, space, busy, run,
         openEditor: record => { setLayer(record.layer); setOffset(0); setDraft(record); setTab('memories'); } });
       else if (tab === 'memories') content = h('div', { className: 'stack' },
@@ -917,19 +1003,13 @@ window.__ModuleLoader__.load({
               h('p', { className: 'path' }, status.paths?.[key]))),
           h('small', null, '普通记忆数据库的位置见总览四层卡片；私人日记位置只在私人页展示，不提供正文。模型与备份不放在插件代码目录，更新插件不会替换记忆或重新下载模型。')),
         h('div', { className: 'panel stack' }, h('h3', null, '本地语义组合'),
-          h('label', null, '本地语义组合', h('select', { 'aria-label': '本地语义组合', value: config.embeddingMode,
+          h('label', null, '本地语义组合', h('select', { ref: semanticSelect, 'aria-label': '本地语义组合', value: config.embeddingMode,
             onChange: event => patchConfig('embeddingMode', event.target.value) },
             ...[['off', '标准 · 不加载模型'], ['cpu', '本地语义 · BGE-small / CPU'], ['enhanced', '本地增强 · Qwen3 / Vulkan 或 CPU']]
               .map(([value, label]) => h('option', { key: value, value }, label)))),
           h('p', { className: 'muted' }, '三个组合共用同一记忆库。首次模型下载须手动执行随包安装脚本，之后只读本地模型，不向 embedding 服务上传正文。先保存选择，再准备索引；关闭语义仍保留完整四层记忆。增强指模型规模，不保证在每种记忆上都优于 CPU 组合。'),
-          h('p', null, `当前：${status.semantic?.ready ? '模型就绪' : '未加载 / 未就绪'} · 覆盖 ${status.semantic?.index?.indexed ?? 0} / ${status.semantic?.index?.total ?? '?'} 条`),
-          (status.semantic?.tasks?.[0] || status.semantic?.lastTask) ? h('small', null, (() => {
-            const task = status.semantic.tasks?.[0] || status.semantic.lastTask;
-            return `${task.kind === 'prewarm' ? '空闲索引准备' : '前台语义请求'}：${taskStates[task.state] || task.state}${task.code ? `（${task.code}）` : ''}`;
-          })()) : null,
+          h(SemanticSummary, { status }),
           status.semantic?.directory ? h('code', { className: 'path' }, status.semantic.directory) : null,
-          status.semantic?.error ? h('div', { className: 'message error', role: 'alert' },
-            `${status.semantic.error.code} · ${status.semantic.error.message}`) : null,
           h('details', null, h('summary', null, '模型高级选项'),
             h('div', { className: 'stack' },
               field('模型包绝对路径（留空使用默认组合）', config.embeddingModelPath, value => patchConfig('embeddingModelPath', value)),
@@ -945,8 +1025,8 @@ window.__ModuleLoader__.load({
                 value => patchConfig('embeddingRelativeFloor', value), 'number', { min: -1, max: 1, step: 0.05 }),
               h('p', { className: 'muted' }, '冷启动先校验文件，再加载模型和增量索引。超时或失败明确标记降级，不会停止保存普通记忆。显卡初始化失败可改用 CPU，不连接已有的未知模型服务。'))),
           h('div', { className: 'row' }, button('保存语义设置', () => saveSection(semanticKeys), 'primary'),
-            button('准备本地语义索引', () => run(() => request(space, '/semantic/prepare', {}), '本地模型与语义索引已就绪。')),
-            button('重新校验模型并重建语义索引', () => run(() => request(space, '/semantic/rebuild', {}), '模型已重新校验，派生语义索引已重建。'))),
+            button('准备本地语义索引', () => run(() => request(space, '/semantic/prepare', {}), '本地模型与语义索引已就绪。', true)),
+            button('重新校验模型并重建语义索引', () => run(() => request(space, '/semantic/rebuild', {}), '模型已重新校验，派生语义索引已重建。', true))),
           h('small', null, '空间空闲时只为已启用的本地语义组合准备普通索引，前台请求优先。私人日记和 L0 不进入向量索引。模型、向量与缓存不进入记忆备份；删除普通记忆同时清理其向量。')),
         h('div', { className: 'panel stack' }, h('h3', null, '模型文件与下载'),
           ...(status.modelPacks ?? []).map(pack => h('div', { className: 'stack', key: pack.edition },
@@ -1127,14 +1207,15 @@ window.__ModuleLoader__.load({
             status.unavailable ? '记忆服务：当前空间已暂停' : '记忆服务：已挂载'),
           h('span', { className: 'badge' }, currentWorkspace ? `当前工作区：${workspaceName(currentWorkspace) || currentWorkspace.cwd}` : `旧空间：${space}`),
           h('span', { className: 'badge' }, boundWorkspace ? '工作区：已绑定' : binding ? '工作区：绑定待核对' : '工作区：未绑定'),
-          h('span', { className: 'badge' }, status.unavailable ? '整理与检索：不可用' : '整理与检索：本地运行'),
+          h('span', { className: 'badge' }, status.unavailable ? '记忆检索：不可用' : '记忆检索：本地运行'),
           h('span', { className: 'badge' }, `上下文注入：${status.config.injectContext ? '已开启' : '已关闭'}`)) : null,
         h('nav', { className: 'tabs', 'aria-label': '记忆管理' },
           ...[['overview', '总览'], ['memories', '分层记忆'], ['graph', '记忆图谱'], ['recall', '回忆与整理'], ['private', '私人日记'], ['settings', '设置与迁移']]
             .map(([id, label]) => h('button', { key: id, type: 'button', role: 'tab', 'aria-selected': tab === id, onClick: () => { setTab(id); setNotice(null); } }, label))),
         Object.keys(edits).length > 0 && h('div', { className: 'row' }, h('small', null, '有未保存的设置；请在相应区块保存。'), button('放弃设置草稿', () => setEdits({}))),
         notice ? h('div', { className: `message ${notice.error ? 'error' : ''}`, role: notice.error ? 'alert' : 'status' }, notice.text) : null,
-        status?.error ? h('div', { className: 'message error' }, `${status.error.code} · ${status.error.message}`) : null,
+        status?.error && !(['overview', 'settings'].includes(tab) && !status.unavailable && status.error.operation === 'semantic') ?
+          h('div', { className: 'message error' }, `${status.error.code} · ${status.error.message}`) : null,
         status?.searchIndex?.some(index => !index.current) ? h('div', { className: 'message error', role: 'alert' },
           '分词索引需要升级，旧索引不会参与召回。请在设置中重建搜索索引。') : null,
         ...(status?.errors || []).map((error, i) => h('div', { className: 'message error', key: i }, `${error.code} · ${error.message}`)),

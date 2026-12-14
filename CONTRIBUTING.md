@@ -1,6 +1,6 @@
 # Contributing
 
-Tidal Memory uses workspace-shared, four-layer memory for DeepSeek Harness 0.2.2-rc.5. Capture, deterministic classification and local rule-based consolidation do not call a model. Optional model-assisted consolidation uses the configured host or API route; embedding inference is local, with BGE-small CPU and Qwen3/Vulkan packs kept outside plugin code.
+Tidal Memory uses workspace-shared, four-layer memory for DeepSeek Harness 0.3.0-rc.2 and 0.2.2-rc.5. Capture, deterministic classification and local rule-based consolidation do not call a model. Optional model-assisted consolidation uses the configured host or API route; embedding inference is local, with BGE-small CPU and Qwen3/Vulkan packs kept outside plugin code.
 
 ## Areas where help is welcome
 
@@ -24,6 +24,8 @@ Run the relevant checks before opening a pull request:
 
 ```powershell
 pnpm install:host
+pnpm install:rc2
+pnpm test:rc2
 pnpm test
 pnpm test:host
 pnpm check
@@ -32,7 +34,11 @@ pnpm bench:graph
 pnpm bench 10000
 ```
 
-The repository targets DeepSeek Harness `0.2.2-rc.5` and Node.js 24. Changes involving prompt delivery should distinguish provider registration, session event projection, and actual network delivery; do not claim a request was sent unless the host exposes evidence for it.
+Core compatibility targets DeepSeek Harness `0.2.2-rc.5` and `0.3.0-rc.2` on Node.js 24. Run each fixture in its own process with `TIDAL_HOST_MODULES` unset. `tests/core-requests.mjs` exercises both real agent loops with synthetic memory and an in-process transport; this does not certify the desktop UI or an external provider.
+
+For first-turn contention, set `TIDAL_MODEL_ROOT` to the directory containing the installed `models` folder and run `node scripts/bench-semantic.mjs --first-turn`. Run separately from the test suite. `firstMs` measures pre-step through context assembly, not provider latency. Stage totals overlap: `syncMs` includes index queueing and model work, including background work after the foreground returns. The same-space and cross-space probes interrupt five new documents after the third inference. Compare document calls, final indexed counts, hits and repeated-run medians, not a single cold start. The probe uses temporary stores and prints aggregate data only.
+
+With the same model root, `node scripts/bench-semantic.mjs --contrast` writes `.preview/semantic-contrast.json` separately from the default 200 labels. Six synthetic pairs differ by project, environment or decision. For each direction, measure the top five query-channel picks with both records present, then repeat in a separate store with the target side withheld. `both` is exposure, not a ranking error; `wrongFirstOfPair` counts only co-retrieved pairs with the distractor ahead. `withheldDistractor` counts returns of the designated alternative when the target is absent. In the initial run all three modes ranked the target ahead in 12/12 but also returned the alternative in 12/12 withheld cases. This probes candidate selection, not final answers or real-world accuracy. Do not tune thresholds against these examples.
 
 Host dependencies are pinned in `tests/host-fixture`, separately from the plugin package. Missing or mismatched dependencies fail the tests instead of skipping. The CI host step exercises the real host agent loop up to a fake transport's received request; it does not call a provider or cover compaction and long-conversation continuity.
 

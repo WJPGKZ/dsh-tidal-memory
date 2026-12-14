@@ -1,6 +1,6 @@
 {
   "name": "dsh-tidal-memory",
-  "version": "1.0.3",
+  "version": "1.1.1",
   "description": "四层共享记忆、场景经历召回与受控 Markdown 私人日记的 DeepSeek Harness 插件。",
   "type": "module",
   "packageManager": "pnpm@11.28.5",
@@ -13,18 +13,21 @@
     "./package.json": "./package.json"
   },
   "files": ["index.js", "index.d.ts", "client.js", "src/backup-key.js", "src/database.js", "src/edition.json",
+    "src/host-contract.js", "src/request-context.js",
     "src/embedding-worker.js", "src/embedding.js", "src/event-capture.js", "src/forget-ledger.js", "src/graph-index.js", "src/graph-semantic.js", "src/graph.js",
     "src/host-deps.js", "src/journal-files.js", "src/model-consolidation.js", "src/model-packs.js", "src/model.js", "src/private-journal.js", "src/private-session-registry.js", "src/runtime.js",
     "src/semantic-index.js", "src/sleep-context.js", "src/store.js", "src/topic-index.js", "src/transfer.js", "src/workspace-storage.js",
     "scripts/setup-model.mjs", "scripts/bench-topics.mjs", "scripts/bench-backup.mjs", "scripts/migrate-workspaces.mjs",
     "cordis.patch.yml", "README.md", "CONTRIBUTING.md", "LICENSE"],
-  "engines": {"node": ">=24.0.0", "dsh": "0.2.2-rc.5"},
+  "engines": {"node": ">=24.0.0", "dsh": "0.2.2-rc.5 || 0.3.0-rc.2"},
   "scripts": {
     "test": "node --test tests/*.test.mjs",
     "test:unit": "node --test --test-concurrency=2 tests/memory.test.mjs tests/runtime.test.mjs tests/capture.test.mjs tests/review.test.mjs tests/effectiveness.test.mjs tests/encoding.test.mjs tests/sleep-context.test.mjs tests/private-journal.test.mjs tests/model-organization.test.mjs tests/semantic.test.mjs tests/process-lock.test.mjs tests/topics.test.mjs tests/graph.test.mjs tests/graph-semantic.test.mjs tests/release-policy.test.mjs tests/backup-encryption.test.mjs tests/backup-boundary.test.mjs tests/restore-forget.test.mjs tests/lifecycle.test.mjs",
     "test:models": "node --test tests/local-model.test.mjs",
     "pack:editions": "node scripts/pack-editions.mjs",
     "test:host": "node --test tests/host*.test.mjs",
+    "test:rc2": "node --test tests/rc2/request.test.mjs",
+    "install:rc2": "pnpm --dir tests/rc2 install --ignore-workspace --config.auto-install-peers=true --ignore-scripts --frozen-lockfile",
     "install:host": "pnpm --dir tests/host-fixture install --ignore-workspace --config.auto-install-peers=true --ignore-scripts --frozen-lockfile",
     "check": "node scripts/check.mjs",
     "test:ui": "node scripts/ui-test.mjs",
@@ -42,13 +45,13 @@
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },
-  "peerDependencies": {"@deepseek-ai/dsh": "0.2.2-rc.5"},
+  "peerDependencies": {"@deepseek-ai/dsh": "0.2.2-rc.5 || 0.3.0-rc.2"},
   "peerDependenciesMeta": {"@deepseek-ai/dsh": {"optional": true}},
   "dsh": {
     "bundle": {"patch": "./cordis.patch.yml"},
     "client": {
       "platform": "web",
-      "inject": ["@deepseek-ai/dsh-client-runtime", "@deepseek-ai/dsh-client-ui-settings"]
+      "inject": ["@deepseek-ai/dsh-client-ui-settings"]
     }
   },
   "repository": {"type": "git", "url": "git+https://github.com/WJPGKZ/dsh-tidal-memory.git"},

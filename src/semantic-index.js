@@ -35,6 +35,7 @@ export class SemanticIndex {
       PRAGMA user_version=1;
     `); } catch (error) { this.db.close(); throw error; }
     this.queue = Promise.resolve();
+    this.waitingQueries = new Set();
     this.state = 'idle';
     this.closed = false;
     this.initialized = false;
@@ -82,20 +83,33 @@ export class SemanticIndex {
     });
     this.initialized = true;
   }
-  sync(embedder, { signal } = {}) {
+  sync(embedder, { signal, shouldYield, validate } = {}) {
+    const modelKey = embedder.key;
+    const request = { modelKey, signal };
+    if (!shouldYield) this.waitingQueries.add(request);
     const run = async () => {
+      this.waitingQueries.delete(request);
       requireValue(!this.closed, 'CLOSED', '语义索引已关闭。', 503);
-      const modelKey = embedder.key;
       const check = () => {
         requireValue(!signal?.aborted, 'SEMANTIC_CANCELLED', '本地语义准备已取消。', 409);
         requireValue(!this.closed && embedder.key === modelKey, 'MODEL_CHANGED', '索引已关闭或模型已切换。', 409);
         this.store.reconcileForgetLedger();
+        requireValue(!signal?.aborted, 'SEMANTIC_CANCELLED', '本地语义准备已取消。', 409);
       };
       check();
+      this.modelKey = modelKey;
+      this.error = null;
       this.state = 'indexing';
       try {
+        const pause = () => {
+          this.state = 'partial';
+          return { paused: true };
+        };
+        if (shouldYield?.()) return pause();
         const pack = await embedder.ready();
         check();
+        validate?.();
+        if (shouldYield?.()) return pause();
         if (this.db.prepare("SELECT value FROM metadata WHERE key='model'").get()?.value !== pack.fingerprint) {
           transaction(this.db, () => {
             this.db.exec('DELETE FROM documents');
@@ -110,6 +124,7 @@ export class SemanticIndex {
         const flush = () => {
           if (!prepared.length) return;
           check();
+          validate?.();
           const committed = [];
           transaction(this.db, () => {
             const remove = this.db.prepare('DELETE FROM documents WHERE id=?');
@@ -130,7 +145,18 @@ export class SemanticIndex {
           indexed += committed.length;
           prepared.length = 0;
         };
+        // An already queued same-index query can commit the batch with its own work, avoiding a second WAL sync.
+        const yieldBatch = () => {
+          const next = [...this.waitingQueries].find(item => item.modelKey === modelKey && !item.signal?.aborted);
+          if (next) {
+            check();
+            validate?.();
+            next.batch = { fingerprint: pack.fingerprint, prepared };
+          } else flush();
+          return pause();
+        };
         for (const id of [...this.dirty]) {
+          if (shouldYield?.()) return yieldBatch();
           check();
           const record = this.store.raw(id);
           if (!record || this.store.isPrivateQuarantined(record) || !indexable(record)) {
@@ -139,12 +165,19 @@ export class SemanticIndex {
             continue;
           }
           const contentHash = memoryContentHash(record);
-          const chunks = semanticChunks(memorySearchText(record), pack.chunkSize), vectors = [];
-          for (let offset = 0; offset < chunks.length; offset += 16) {
-            vectors.push(...await embedder.embed(chunks.slice(offset, offset + 16), 'document'));
-            check();
+          const reused = request.batch && request.batch.fingerprint === pack.fingerprint &&
+            request.batch.prepared.find(item => item.id === id && item.contentHash === contentHash);
+          if (reused) prepared.push(reused);
+          else {
+            const chunks = semanticChunks(memorySearchText(record), pack.chunkSize), vectors = [];
+            for (let offset = 0; offset < chunks.length; offset += 16) {
+              vectors.push(...await embedder.embed(chunks.slice(offset, offset + 16), 'document'));
+              check();
+              if (offset + 16 < chunks.length && shouldYield?.()) return yieldBatch();
+            }
+            prepared.push({ id, contentHash, vectors });
           }
-          prepared.push({ id, contentHash, vectors });
+          if (shouldYield?.()) return yieldBatch();
           if (prepared.length >= 16) flush();
         }
         flush();

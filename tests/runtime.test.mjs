@@ -30,6 +30,31 @@ function fixture(t, overrides = {}, runtimeOptions = {}) {
   return { runtime, ctx, agent, agents, config, root, cwd, modelCalls: () => modelCalls };
 }
 
+test('rc2 metadata uses selected units only; old-format titles cannot grant a model route', t => {
+  const { runtime, ctx, agent } = fixture(t);
+  const header = { ...agent.session.header, id: agent.id };
+  ctx.sessionProjections = {
+    getProjections(session, keys) {
+      assert.equal(session, agent.session);
+      assert.deepEqual(keys, ['title', 'modelSelection']);
+      return { values: { title: 'live', modelSelection: { next: { provider: 'local', model: 'next' } } } };
+    },
+    getProjectionsFromCache(row, keys, options) {
+      if (!options) return undefined;
+      assert.deepEqual(keys, ['title']);
+      assert.equal(options.acceptLowerFormatVersion, true);
+      return { values: { title: 'cold', modelSelection: { next: { provider: 'wrong', model: 'stale' } } } };
+    },
+  };
+  const live = runtime.sessionChoice(header, agent);
+  assert.equal(live.title, 'live');
+  assert.equal(live.model, 'next');
+  const cold = runtime.sessionChoice({ ...header, id: 'cold' });
+  assert.equal(cold.title, 'cold');
+  assert.equal(cold.model, '');
+  assert.equal(cold.provider, '');
+});
+
 test('status version matches the installed package manifest', async t => {
   const { runtime } = fixture(t);
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -54,6 +79,7 @@ test('registered workspaces bind without sessions; rename and unbind never migra
   await assert.rejects(f.runtime.api('GET', '/workspaces', new URLSearchParams()), { code: 'WORKSPACE_DIRECTORY_UNAVAILABLE' });
   f.ctx.workspaceRegistry = { list: () => rows, get: id => rows.find(item => item.id === id) };
   const catalog = (await f.runtime.api('GET', '/workspaces', new URLSearchParams())).items;
+  assert.ok(rows.every(row => !existsSync(join(row.path, '.tidal-memory'))));
   assert.ok(catalog.every(row => !row.error && !row.bound && !('sessionIds' in row)));
   assert.deepEqual(catalog.map(({ id, title, cwd }) => ({ id, title, cwd })),
     rows.map(({ id, title, path: cwd }) => ({ id, title, cwd })));
@@ -1065,7 +1091,13 @@ test('exposed and inherited private sessions cannot write ordinary memory but st
     lineageId: store.lineageId, provider: 'synthetic', model: 'test', now: new Date().toISOString() });
   let observed = 0;
   store.recordPrivateObservation = () => { observed++; return true; };
-  runtime.pendingPrivateObservations.set(agent.id, { turn: 1, step: 1 });
+  for (const [admitted, interrupted] of [[false, false], [true, true]]) {
+    runtime.pendingPrivateObservations.set(agent.id, { turn: 0, step: 1, admitted });
+    runtime.onEvent(agent.session, { type: 'assistant/message', seq: 0, time: Date.now(),
+      data: { turn: 0, step: 1, interrupted, message: { role: 'assistant', content: [] } } });
+    assert.equal(observed, 0);
+  }
+  runtime.pendingPrivateObservations.set(agent.id, { turn: 1, step: 1, admitted: true });
   runtime.onEvent(agent.session, { type: 'assistant/message', seq: 1, time: Date.now(),
     data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'PRIVATE_ASSISTANT' }] } } });
   runtime.onEvent(agent.session, { type: 'user/message', seq: 2, time: Date.now(),

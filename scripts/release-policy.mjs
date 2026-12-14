@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 
 export const SOURCE_FILES = Object.freeze([
+  'host-contract.js', 'request-context.js',
   'backup-key.js', 'database.js', 'edition.json', 'embedding-worker.js', 'embedding.js',
   'event-capture.js', 'forget-ledger.js', 'graph-index.js', 'graph-semantic.js', 'graph.js', 'host-deps.js', 'model-packs.js',
   'journal-files.js', 'model-consolidation.js', 'model.js', 'private-journal.js', 'private-session-registry.js', 'runtime.js', 'semantic-index.js', 'sleep-context.js',

@@ -275,6 +275,180 @@ test('idle maintenance prewarms only ordinary vectors and foreground work can pr
   assert.ok(result.picked.some(item => item.id === memory.id));
   assert.equal(store.semanticIndex.status().indexed, 1);
   assert.equal(JSON.stringify(embedding.calls).includes('CANARY'), false);
+  assert.equal(embedding.calls.filter(call => call.kind === 'document').length, 1);
+});
+
+test('idle prewarm prioritizes the last real conversation, ignores unbound events and deduplicates work', async t => {
+  const { runtime, config, store, agent, embedding, root } = fixture(t, { idleMinutes: 1 });
+  config.bindings.push({ space: 'aaa', cwd: join(root, 'aaa') });
+  runtime.syncConfig();
+  const other = runtime.space('aaa');
+  other.create({ layer: 'L2', text: 'older project' }, ADMIN);
+  store.create({ layer: 'L2', text: 'active project' }, ADMIN);
+  runtime.onEvent(agent.session, { type: 'user/message', seq: 1, time: Date.now(), data: message('hello') });
+  await runtime.tick();
+  assert.equal(embedding.calls.length, 0);
+  const later = Date.now() + 120000;
+  runtime.clock = () => new Date(later);
+  embedding.pause();
+  await runtime.tick();
+  assert.equal(runtime.requestPrewarm(other).state, 'busy');
+  agent.session.header.cwd = join(root, 'unbound');
+  runtime.onEvent(agent.session, { type: 'turn/start', data: { turn: 2 } });
+  await runtime.preStep({ agent }, admit('ignored'));
+  embedding.resume();
+  await Promise.all([...runtime.jobs]);
+  assert.match(embedding.calls[0].texts[0], /active project/);
+  assert.equal(other.semanticIndex.status().indexed, 1);
+  assert.equal(runtime.semanticTasks.size, 0);
+});
+
+test('a paused background space waits for both foreground queries and preserves the queued space', async t => {
+  const { runtime, embedding, store, agent } = fixture(t);
+  const background = runtime.space('background'), queued = runtime.space('queued');
+  for (const text of ['first doc', 'second doc']) background.create({ layer: 'L2', text }, ADMIN);
+  queued.create({ layer: 'L2', text: 'third doc' }, ADMIN);
+  store.create({ layer: 'L2', text: 'SQLite' }, ADMIN);
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const queries = Promise.withResolvers(), finish = Promise.withResolvers();
+  const embed = embedding.embed.bind(embedding);
+  let count = 0, paused = false;
+  embedding.embed = async (texts, kind) => {
+    if (kind === 'document' && !paused) {
+      paused = true;
+      started.resolve();
+      await release.promise;
+    }
+    if (kind === 'query' && ++count === 2) { queries.resolve(); await finish.promise; }
+    return embed(texts, kind);
+  };
+  runtime.requestPrewarm(background, true);
+  runtime.requestPrewarm(queued, true);
+  await started.promise;
+  const a = runtime.recallForAgentAsync(agent, '数据保存在哪里？');
+  const b = runtime.recallForAgentAsync(agent, '数据库');
+  release.resolve();
+  await queries.promise;
+  const first = await Promise.race([a, b]);
+  const progress = background.semanticIndex.status().indexed;
+  const waiting = !queued.semanticIndex;
+  finish.resolve();
+  await Promise.all([a, b, ...runtime.jobs]);
+  assert.equal(first.semanticStatus.state, 'ready');
+  assert.equal(progress, 1);
+  assert.ok(waiting);
+  assert.equal(background.semanticIndex.status().indexed, 2);
+  assert.equal(queued.semanticIndex.status().indexed, 1);
+  assert.equal(embedding.calls.filter(call => call.kind === 'document').length, 4);
+});
+
+test('handoff rechecks edited and forgotten documents before committing the foreground batch', async t => {
+  const { runtime, embedding, store, agent } = fixture(t);
+  const records = ['SQLite old', 'SQLite remove', 'SQLite keep'].map(text => store.create({ layer: 'L2', text }, ADMIN));
+  const embed = embedding.embed.bind(embedding);
+  let foreground, calls = 0;
+  embedding.embed = async (texts, kind) => {
+    const vectors = await embed(texts, kind);
+    if (kind === 'document' && ++calls === 3) {
+      foreground = runtime.recallForAgentAsync(agent, '数据保存在哪里？');
+      store.update(records[0].id, { text: '帆船' }, records[0].revision, ADMIN);
+      store.forget(records[1].id, ADMIN);
+    }
+    return vectors;
+  };
+  runtime.requestPrewarm(store, true);
+  await Promise.allSettled([...runtime.jobs]);
+  const result = await foreground;
+  assert.equal(result.semanticStatus.state, 'ready');
+  assert.equal(calls, 4);
+  assert.deepEqual(result.picked.map(row => row.id), [records[2].id]);
+  assert.equal(store.semanticIndex.status().indexed, 2);
+});
+
+test('privacy changes during prewarm prevent even a completed document from entering a foreground batch', async t => {
+  const { runtime, embedding, store, agent } = fixture(t);
+  store.create({ layer: 'L2', text: 'SQLite', sessionId: 'prior-session' }, ADMIN);
+  const embed = embedding.embed.bind(embedding);
+  let foreground;
+  embedding.embed = async (texts, kind) => {
+    if (kind === 'document' && !foreground) {
+      foreground = runtime.recallForAgentAsync(agent, '数据库');
+      runtime.privateSessionRegistry().markExposed({ sessionId: 'prior-session', space: store.name,
+        lineageId: store.lineageId, provider: 'synthetic', model: 'test', now: new Date().toISOString() });
+    }
+    return embed(texts, kind);
+  };
+  runtime.requestPrewarm(store, true);
+  await Promise.allSettled([...runtime.jobs]);
+  const result = await foreground;
+  assert.equal(result.picked.length, 0);
+  assert.equal(store.semanticIndex.status().indexed, 0);
+  await Promise.allSettled([...runtime.jobs]);
+  assert.equal(runtime.semanticTasks.size, 0);
+});
+
+test('a partial long document is never committed when prewarm yields to a different space', async t => {
+  const { runtime, embedding, agent } = fixture(t);
+  const other = runtime.space('other');
+  other.create({ layer: 'L2', text: 'long '.repeat(1400) }, ADMIN);
+  const embed = embedding.embed.bind(embedding);
+  let foreground, duringQuery;
+  embedding.embed = async (texts, kind) => {
+    if (kind === 'document' && !foreground) {
+      assert.equal(texts.length, 16);
+      foreground = runtime.recallForAgentAsync(agent, '数据库');
+    }
+    if (kind === 'query') duringQuery = other.semanticIndex.status().indexed;
+    return embed(texts, kind);
+  };
+  runtime.requestPrewarm(other, true);
+  await Promise.all([...runtime.jobs]);
+  await foreground;
+  assert.equal(duringQuery, 0);
+  assert.equal(other.semanticIndex.status().indexed, 1);
+});
+
+test('unbinding a paused prewarm discards uncommitted vectors and settles queued jobs', async t => {
+  const { runtime, store, embedding, config } = fixture(t);
+  store.create({ layer: 'L2', text: 'SQLite' }, ADMIN);
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const embed = embedding.embed.bind(embedding);
+  embedding.embed = async (...args) => { started.resolve(); await release.promise; return embed(...args); };
+  runtime.requestPrewarm(store, true);
+  runtime.requestPrewarm(runtime.space('queued'), true);
+  await started.promise;
+  config.bindings = [];
+  runtime.syncConfig();
+  release.resolve();
+  await Promise.allSettled([...runtime.jobs]);
+  assert.equal(store.semanticIndex.status().indexed, 0);
+  assert.equal(runtime.semanticTasks.size, 0);
+  assert.equal(runtime.jobs.size, 0);
+  assert.equal(runtime.lastError, null);
+});
+
+test('background failure releases the queue and shutdown cancels queued preparations', async t => {
+  const { runtime, store, embedding } = fixture(t);
+  const other = runtime.space('other');
+  store.create({ layer: 'L2', text: 'SQLite' }, ADMIN);
+  other.create({ layer: 'L2', text: 'other' }, ADMIN);
+  const embed = embedding.embed.bind(embedding);
+  embedding.embed = async (...args) => {
+    embedding.embed = embed;
+    throw new MemoryError('TEST_FAILURE', 'synthetic failure');
+  };
+  runtime.requestPrewarm(store, true);
+  runtime.requestPrewarm(other, true);
+  await Promise.allSettled([...runtime.jobs]);
+  assert.equal(runtime.lastError.code, 'TEST_FAILURE');
+  assert.equal(other.semanticIndex.status().indexed, 1);
+  embedding.pause();
+  runtime.requestPrewarm(store, true);
+  runtime.requestPrewarm(other, true);
+  await new Promise(resolve => setImmediate(resolve));
+  await runtime.close();
+  assert.equal(runtime.semanticTasks.size, 0);
+  assert.equal(runtime.jobs.size, 0);
 });
 
 test('a late embedding cannot replace a record changed or forgotten while it was running', async t => {
@@ -386,8 +560,12 @@ test('cancelled and configuration-obsolete preparation never injects late semant
   await new Promise(resolve => setImmediate(resolve));
   config.embeddingMode = 'off';
   runtime.syncConfig();
+  assert.deepEqual(runtime.semanticDiagnostics(store.name).tasks, []);
   embedding.resume();
   await obsolete;
+  await Promise.allSettled([...runtime.jobs]);
+  assert.equal(runtime.semanticDiagnostics(store.name).lastTask, null);
+  assert.equal(runtime.semanticDiagnostics(store.name).index, null);
   assert.equal(runtime.sessions.get(agent.id).semantic, null);
 });
 
@@ -404,6 +582,29 @@ test('missing local model is an explicit lexical fallback and does not prevent s
   assert.equal(result.semanticStatus.state, 'degraded');
   assert.ok(result.picked.some(item => item.id === memory.id));
   assert.equal(store.create({ layer: 'L2', text: 'new memory' }, ADMIN).status, 'active');
+});
+
+test('switching embedding modes drops obsolete errors, tasks and index status without clearing unrelated errors', async t => {
+  const { runtime, config, embedding, agent, store } = fixture(t);
+  const status = () => runtime.api('GET', '/status', new URLSearchParams({ space: store.name }));
+  embedding.ready = async () => { throw new MemoryError('MODEL_NOT_INSTALLED', 'synthetic missing model'); };
+  await runtime.recallForAgentAsync(agent, 'SQLite');
+  const failed = await status();
+  assert.equal(failed.error.code, 'MODEL_NOT_INSTALLED');
+  assert.equal(failed.semantic.index.error.code, 'MODEL_NOT_INSTALLED');
+  const other = await runtime.api('GET', '/status', new URLSearchParams({ space: 'other' }));
+  assert.equal(other.error, null);
+  assert.equal(other.semantic.lastTask, null);
+  assert.equal(other.semantic.index, null);
+  config.embeddingMode = 'off';
+  const off = await status();
+  assert.equal(off.error, null);
+  assert.equal(off.semantic.lastTask, null);
+  assert.equal(off.semantic.index, null);
+  runtime.noteError('CAPTURE_FAILED', 'synthetic capture failure', { operation: 'capture', space: store.name });
+  config.embeddingMode = 'enhanced';
+  embedding.ready = () => assert.fail('reading status should not start a model');
+  assert.equal((await status()).error.code, 'CAPTURE_FAILED');
 });
 
 test('async tool retrieval rechecks workspace authorization after local preparation', async t => {

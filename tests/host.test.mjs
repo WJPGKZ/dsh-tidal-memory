@@ -372,6 +372,8 @@ test('real rc5 Cordis lifecycle, volatile configuration, tools, context and priv
     const beforeReply = openDatabase(join(root, 'spaces', 'shared', 'system', 'private', 'journal.sqlite3'));
     assert.equal(beforeReply.prepare('SELECT count(*) AS n FROM journal_observations').get().n, 0);
     beforeReply.close();
+    ctx.emit('session/event', session, { type: 'user/message', time: Date.now(),
+      data: { role: 'user', source: { kind: 'runtime-context', sections: [privateContext] } } });
     ctx.emit('session/event', session, { type: 'assistant/message', time: Date.now(),
       data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'synthetic response' }] },
         stream: [] } });

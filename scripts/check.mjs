@@ -14,9 +14,13 @@ for (const file of files(process.cwd()).filter(file => /\.(js|mjs)$/.test(file))
   if (result.status !== 0) { console.error(result.stderr); process.exit(1); }
 }
 const manifest = JSON.parse(readFileSync('package.json', 'utf8'));
-const fixture = JSON.parse(readFileSync(join('tests', 'host-fixture', 'package.json'), 'utf8'));
-const host = manifest.engines.dsh;
-if (!host || manifest.peerDependencies['@deepseek-ai/dsh'] !== host ||
-    Object.entries(fixture.dependencies).some(([name, version]) => name.startsWith('@deepseek-ai/dsh-') && version !== host))
+const host = ['host-fixture', 'rc2'].map(dir => {
+  const { dependencies } = JSON.parse(readFileSync(join('tests', dir, 'package.json'), 'utf8'));
+  const target = dependencies['@deepseek-ai/dsh-agent-loop'];
+  if (!target || Object.entries(dependencies).some(([name, version]) => name.startsWith('@deepseek-ai/dsh-') && version !== target))
+    throw new Error(`Mixed host versions in ${dir}`);
+  return target;
+}).join(' || ');
+if (manifest.engines.dsh !== host || manifest.peerDependencies['@deepseek-ai/dsh'] !== host)
   throw new Error('Host compatibility declarations and fixture dependencies must match.');
 console.log('Syntax and package checks passed.');
